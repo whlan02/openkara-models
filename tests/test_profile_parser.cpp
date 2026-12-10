@@ -7,10 +7,12 @@
 // success, non-zero on failure.
 
 #include <cstdio>
+#include <map>
 #include <string>
 #include "profile_parser.hpp"
 
 using ort_smoke::count_cpu_nodes;
+using ort_smoke::cpu_op_counts;
 using ort_smoke::count_nodes;
 using ort_smoke::count_total_nodes;
 
@@ -102,6 +104,31 @@ int main() {
 
     // Truncated JSON — should return -1.
     check_eq(count_cpu_nodes("[{\"cat\":\"Node\""), -1, "truncated");
+
+    // Per-op CPU counts: only CPU events, grouped by op_name; nested args skipped.
+    {
+        std::map<std::string, int> ops;
+        const bool ok = cpu_op_counts(
+            R"([
+                {"cat":"Session","name":"session_initialization","args":{}},
+                {"cat":"Node","args":{"provider":"WebGpuExecutionProvider","op_name":"MatMul"}},
+                {"cat":"Node","args":{"provider":"CPUExecutionProvider","op_name":"Shape","input_type_shape":[{"float":[1,2]}]}},
+                {"cat":"Node","args":{"provider":"CPUExecutionProvider","op_name":"Shape"}},
+                {"cat":"Node","args":{"provider":"CPUExecutionProvider","op_name":"FusedMatMul"}},
+                {"cat":"Node","args":{"provider":"CPUExecutionProvider"}}
+            ])",
+            ops);
+        check_eq(ok ? 1 : 0, 1, "cpu_op_counts_ok");
+        check_eq(static_cast<int>(ops.size()), 3, "cpu_op_counts_distinct");
+        check_eq(ops["Shape"], 2, "cpu_op_counts_shape");
+        check_eq(ops["FusedMatMul"], 1, "cpu_op_counts_fused_matmul");
+        check_eq(ops[""], 1, "cpu_op_counts_missing_op_name");
+        check_eq(ops.count("MatMul") ? 1 : 0, 0, "cpu_op_counts_ignores_other_providers");
+    }
+    {
+        std::map<std::string, int> ops{{"stale", 1}};
+        check_eq(cpu_op_counts("{}", ops) ? 1 : 0, 0, "cpu_op_counts_not_array");
+    }
 
     if (failures == 0) {
         printf("ALL PASS\n");

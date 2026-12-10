@@ -47,6 +47,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <map>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -270,9 +271,23 @@ void print_json_field_bool(const char* key, bool value, bool last) {
 
 // Print the trailing fields that every JSON output (success or failure)
 // must include so the schema is consistent across all paths.
+// cpu_op_types is null when the profile was not measured.
 void print_json_trailer(int cpu_node_count, bool used_fallback,
                         int total_node_count = -1,
-                        int provider_node_count = -1) {
+                        int provider_node_count = -1,
+                        const std::map<std::string, int>* cpu_op_types = nullptr) {
+    if (cpu_op_types != nullptr) {
+        fprintf(g_json_out, "  \"cpu_op_types\": {");
+        bool first = true;
+        for (const auto& entry : *cpu_op_types) {
+            fprintf(g_json_out, "%s\"%s\": %d", first ? "" : ", ",
+                    json_escape(entry.first).c_str(), entry.second);
+            first = false;
+        }
+        fprintf(g_json_out, "},\n");
+    } else {
+        fprintf(g_json_out, "  \"cpu_op_types\": null,\n");
+    }
     if (total_node_count >= 0) {
         fprintf(g_json_out, "  \"total_node_count\": %d,\n", total_node_count);
     } else {
@@ -903,6 +918,8 @@ int main(int argc, char** argv) {
     // End profiling and count total, CPU, and exact requested-provider nodes.
     int cpu_node_count = -1;
     int total_node_count = -1;
+    std::map<std::string, int> cpu_op_types;
+    bool have_cpu_op_types = false;
     std::string profile_json;
     char* profile_path_c = nullptr;
     OrtStatus* prof_st = api->SessionEndProfiling(session, allocator, &profile_path_c);
@@ -918,6 +935,7 @@ int main(int argc, char** argv) {
             profile_json.assign(prof_bytes.begin(), prof_bytes.end());
             cpu_node_count = ort_smoke::count_cpu_nodes(profile_json);
             total_node_count = ort_smoke::count_total_nodes(profile_json);
+            have_cpu_op_types = ort_smoke::cpu_op_counts(profile_json, cpu_op_types);
         }
         // Best-effort cleanup of the profile file (it is also gitignored).
         remove(profile_path.c_str());
@@ -950,7 +968,8 @@ int main(int argc, char** argv) {
         fprintf(g_json_out, "],\n");
     }
     print_json_trailer(
-        cpu_node_count, used_fallback, total_node_count, provider_node_count);
+        cpu_node_count, used_fallback, total_node_count, provider_node_count,
+        have_cpu_op_types ? &cpu_op_types : nullptr);
 
     const bool provider_used =
         provider_assigned == provider && provider_node_count > 0;

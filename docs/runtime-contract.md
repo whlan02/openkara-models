@@ -57,6 +57,8 @@ The repository enforces a **fast CI gate** on every push/PR:
 
 The **authoritative** check for releases remains loading with **official ORT** on **macOS arm64** as above.
 
+The native WebGPU smoke (`scripts/run_native_smoke.py --provider webgpu`) also fails when a compute-heavy op (`MatMul`, `FusedMatMul`, `Conv`, `Softmax`, …; see `WEBGPU_FORBIDDEN_CPU_OPS`) runs on the CPU EP. The harness reports CPU node events per op type as `cpu_op_types`. The plain CPU node count is not gated because ORT deliberately keeps cheap shape ops on CPU.
+
 ## Versioning and migration
 
 When fixing incompatibility (e.g. removing `com.microsoft.nchwc` from default artifacts):

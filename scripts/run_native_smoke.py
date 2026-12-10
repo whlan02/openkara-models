@@ -19,6 +19,7 @@ The report contains:
   - inference
   - provider_assignment
   - fallback_node_count
+  - cpu_op_types       (CPU node events per op type)
 
 Usage::
 
@@ -54,6 +55,22 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import archive_utils  # noqa: E402
 
 SMOKE_DIR = ROOT / "ort" / "smoke"
+
+# Compute-heavy ops that must never fall back to CPU under WebGPU. ORT keeps
+# cheap shape ops (Shape, Gather on shapes, ...) on CPU on purpose, so the raw
+# CPU node count is not a usable gate; a heavy op on CPU means the EP had no
+# kernel for it and every call pays a GPU<->CPU round trip.
+WEBGPU_FORBIDDEN_CPU_OPS = frozenset({
+    "Attention",
+    "Conv",
+    "ConvTranspose",
+    "FusedMatMul",
+    "Gemm",
+    "LayerNormalization",
+    "MatMul",
+    "MultiHeadAttention",
+    "Softmax",
+})
 
 
 def _sha256_file(path: Path) -> tuple[int, str]:
@@ -226,6 +243,15 @@ def validation_failures(report: dict[str, Any], requested_provider: str,
     total_nodes = report.get("total_node_count")
     if type(total_nodes) is not int or total_nodes <= 0:
         failures.append(f"total_node_count must be > 0, got {total_nodes!r}")
+    if requested_provider == "webgpu":
+        cpu_ops = report.get("cpu_op_types")
+        if not isinstance(cpu_ops, dict):
+            failures.append(f"cpu_op_types must be measured for webgpu, got {cpu_ops!r}")
+        else:
+            heavy = sorted(op for op in cpu_ops if op in WEBGPU_FORBIDDEN_CPU_OPS)
+            if heavy:
+                detail = ", ".join(f"{op}x{cpu_ops[op]}" for op in heavy)
+                failures.append(f"compute-heavy ops fell back to CPU under webgpu: {detail}")
     return failures
 
 
@@ -336,6 +362,7 @@ def main() -> int:
         "cpu_node_count": result.get("cpu_node_count"),
         "provider_node_count": result.get("provider_node_count"),
         "fallback_node_count": result.get("fallback_node_count"),
+        "cpu_op_types": result.get("cpu_op_types"),
         "used_fallback": result.get("used_fallback"),
         "harness_exit_code": result.get("harness_exit_code"),
     }

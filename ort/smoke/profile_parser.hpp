@@ -11,6 +11,11 @@
 // cat == "Node" whose args.provider is "CPUExecutionProvider" — i.e. the
 // number of nodes that ran on the CPU EP (the fallback provider).
 //
+// cpu_op_counts() groups those CPU node events by args.op_name, so a gate can
+// tell cheap shape ops that ORT deliberately keeps on CPU from compute-heavy
+// ops (MatMul, Conv, ...) that fell back because the requested EP has no
+// kernel for them.
+//
 // We do not use a full JSON parser library (the harness must stay a single
 // translation unit with no external deps). Instead we scan the file with a
 // small state machine that tracks the current top-level object's cat and
@@ -21,6 +26,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 
 namespace ort_smoke {
@@ -168,47 +174,49 @@ inline void skip_value(JsonLexer& lex, const JsonTok& tok) {
     }
 }
 
-// Parse the ORT profile JSON and count node events whose provider is
-// CPUExecutionProvider. Returns the count, or -1 on parse error.
+// Walk the ORT profile JSON and call on_node(provider, op_name) for every
+// event with cat == "Node" and an args.provider. op_name is empty when the
+// event has none. Returns false on parse error.
 //
 // The profile is a JSON array of objects. We walk the array and, for each
-// object, track whether cat == "Node" and what args.provider is. We do not
-// need to fully deserialize nested structures — when we descend into a
-// nested object or array we just skip it (the provider field is a direct
-// child of args, which is a direct child of the event object).
-inline int count_nodes(const std::string& profile_json, const char* provider_filter) {
+// object, track whether cat == "Node" and what args.provider / args.op_name
+// are. We do not need to fully deserialize nested structures — when we
+// descend into a nested object or array we just skip it (both fields are
+// direct children of args, which is a direct child of the event object).
+template <typename OnNode>
+inline bool for_each_node_event(const std::string& profile_json, OnNode on_node) {
     JsonLexer lex(profile_json);
-    int node_count = 0;
     JsonTok tok = lex.next();
-    if (tok.type != JsonTok::Type::LBracket) return -1;  // expect top-level array
+    if (tok.type != JsonTok::Type::LBracket) return false;  // expect top-level array
 
     while (true) {
         tok = lex.next();
-        if (tok.type == JsonTok::Type::End) return -1;
+        if (tok.type == JsonTok::Type::End) return false;
         if (tok.type == JsonTok::Type::RBracket) break;  // end of array
         if (tok.type == JsonTok::Type::Comma) continue;  // separator between elements
-        if (tok.type != JsonTok::Type::LBrace) return -1;  // expect object
+        if (tok.type != JsonTok::Type::LBrace) return false;  // expect object
 
         // Parse one event object.
         bool is_node = false;
         std::string provider;
+        std::string op_name;
         bool have_provider = false;
         while (true) {
             tok = lex.next();
-            if (tok.type == JsonTok::Type::End) return -1;
+            if (tok.type == JsonTok::Type::End) return false;
             if (tok.type == JsonTok::Type::RBrace) break;  // end of object
             if (tok.type == JsonTok::Type::Comma) continue;
-            if (tok.type != JsonTok::Type::String) return -1;  // expect key
+            if (tok.type != JsonTok::Type::String) return false;  // expect key
             std::string key = tok.text;
             tok = lex.next();
-            if (tok.type != JsonTok::Type::Colon) return -1;
+            if (tok.type != JsonTok::Type::Colon) return false;
             tok = lex.next();
             if (key == "cat") {
                 if (tok.type == JsonTok::Type::String) {
                     is_node = (tok.text == "Node");
                 }
             } else if (key == "args") {
-                // args is an object. Parse it looking for "provider".
+                // args is an object. Parse it looking for "provider" and "op_name".
                 if (tok.type != JsonTok::Type::LBrace) {
                     // Skip whatever value this is.
                     skip_value(lex, tok);
@@ -216,19 +224,19 @@ inline int count_nodes(const std::string& profile_json, const char* provider_fil
                 }
                 while (true) {
                     tok = lex.next();
-                    if (tok.type == JsonTok::Type::End) return -1;
+                    if (tok.type == JsonTok::Type::End) return false;
                     if (tok.type == JsonTok::Type::RBrace) break;
                     if (tok.type == JsonTok::Type::Comma) continue;
-                    if (tok.type != JsonTok::Type::String) return -1;
+                    if (tok.type != JsonTok::Type::String) return false;
                     std::string akey = tok.text;
                     tok = lex.next();
-                    if (tok.type != JsonTok::Type::Colon) return -1;
+                    if (tok.type != JsonTok::Type::Colon) return false;
                     tok = lex.next();
-                    if (akey == "provider") {
-                        if (tok.type == JsonTok::Type::String) {
-                            provider = tok.text;
-                            have_provider = true;
-                        }
+                    if (akey == "provider" && tok.type == JsonTok::Type::String) {
+                        provider = tok.text;
+                        have_provider = true;
+                    } else if (akey == "op_name" && tok.type == JsonTok::Type::String) {
+                        op_name = tok.text;
                     } else {
                         // Skip the value (could be string, number, object,
                         // array, bool, null).
@@ -240,12 +248,39 @@ inline int count_nodes(const std::string& profile_json, const char* provider_fil
                 skip_value(lex, tok);
             }
         }
-        if (is_node && have_provider &&
-            (provider_filter == nullptr || provider == provider_filter)) {
-            ++node_count;
+        if (is_node && have_provider) {
+            on_node(provider, op_name);
         }
     }
-    return node_count;
+    return true;
+}
+
+// Count node events whose provider is provider_filter (all node events when
+// provider_filter is nullptr). Returns -1 on parse error.
+inline int count_nodes(const std::string& profile_json, const char* provider_filter) {
+    int node_count = 0;
+    const bool ok = for_each_node_event(
+        profile_json, [&](const std::string& provider, const std::string&) {
+            if (provider_filter == nullptr || provider == provider_filter) {
+                ++node_count;
+            }
+        });
+    return ok ? node_count : -1;
+}
+
+// Count CPU node events per op_name ("" when the event has no op_name).
+// Returns false on parse error, leaving out unspecified.
+inline bool cpu_op_counts(const std::string& profile_json,
+                          std::map<std::string, int>& out) {
+    std::map<std::string, int> counts;
+    const bool ok = for_each_node_event(
+        profile_json, [&](const std::string& provider, const std::string& op_name) {
+            if (provider == "CPUExecutionProvider") {
+                ++counts[op_name];
+            }
+        });
+    if (ok) out.swap(counts);
+    return ok;
 }
 
 inline int count_cpu_nodes(const std::string& profile_json) {

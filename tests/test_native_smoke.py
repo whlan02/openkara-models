@@ -275,6 +275,7 @@ def test_webgpu_smoke_requires_plugin_and_accepts_valid_report(tmp_path: Path) -
         "provider_assignment": "webgpu",
         "provider_node_count": 42,
         "total_node_count": 50,
+        "cpu_op_types": {"Shape": 6, "Gather": 2},
     }
     assert rns.validation_failures(report, "webgpu") == []
 
@@ -294,6 +295,31 @@ def test_webgpu_smoke_requires_plugin_and_accepts_valid_report(tmp_path: Path) -
     )
     assert r.returncode != 0
     assert "--plugin is required" in r.stderr
+
+
+def test_webgpu_smoke_rejects_heavy_ops_on_cpu() -> None:
+    import run_native_smoke as rns
+
+    report = _valid_smoke_report("webgpu")
+    report["cpu_op_types"] = {"Shape": 6, "FusedMatMul": 20}
+    failures = rns.validation_failures(report, "webgpu")
+    assert any("FusedMatMulx20" in f for f in failures)
+
+
+def test_webgpu_smoke_requires_cpu_op_types() -> None:
+    import run_native_smoke as rns
+
+    report = _valid_smoke_report("webgpu")
+    failures = rns.validation_failures(report, "webgpu")
+    assert any("cpu_op_types" in f for f in failures)
+
+
+def test_heavy_cpu_op_gate_only_applies_to_webgpu() -> None:
+    import run_native_smoke as rns
+
+    report = _valid_smoke_report("coreml")
+    report["cpu_op_types"] = {"MatMul": 3}
+    assert rns.validation_failures(report, "coreml") == []
 
 
 def test_smoke_cpp_compiles_for_webgpu_ep_and_pre23_ort(tmp_path: Path) -> None:
